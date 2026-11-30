@@ -31,12 +31,12 @@ public:
     };
     static const std::array<Entry,41>& entries() {
         static const std::array<Entry,41> list{{
-            {"sipa","S.I.P.A. / Stereo Image & Phase Architect","Spatial",&make<SipaArchitectProcessor>},
+            {"sipa","S.I.P.A. / Stereo Image & Phase","Spatial",&make<SipaProcessor>},
             {"surgical-eq","Surgical Master EQ","EQ",&make<SurgicalEqProcessor>},
             {"vca","VCA Compressor","Dynamics",&make<VcaProcessor>},
             {"true-peak","True-Peak Limiter","Master",&make<TruePeakProcessor>},
             {"dhta","D.H.T.A. / De-Esser & Harshness","Dynamics",&make<DhtaProcessor>},
-            {"transient","Transient Shaper","Dynamics",&make<TransientShaperProcessor>},
+            {"transient","Transient Shaper & Attack Enhancer","Dynamics",&make<TransientProcessor>},
             {"sub-bass","808 Sub-Bass Manager","Bass",&make<SubBassProcessor>},
             {"spectral-restorer","Artifact & Spectral Restorer","Restoration",&make<RestorerProcessor>},
             {"vocal-presence","Vocal Presence & Resonance Architect","Vocal",&make<VocalProcessor>},
@@ -64,7 +64,7 @@ public:
             {"parallel-distortion","Parallel Distortion","Saturation",&make<ParallelProcessor>},
             {"exciter","Exciter","Saturation",&make<ExciterProcessor>},
             {"dynamic-resonance-suppressor","Dynamic Resonance Suppressor","Restoration",&make<DynamicResonanceSuppressorProcessor>},
-            {"breath-mouth-control","Breath / Mouth Control","Vocal",&make<BreathMouthStudioProcessor>},
+            {"breath-mouth-control","Breath / Mouth Control","Restoration",&make<BreathMouthControlProcessor>},
             {"clip-repair","Clip Repair","Restoration",&make<ClipRepairProcessor>},
             {"drum-replacer","Drum Replacer","Drums",&make<DrumReplacerProcessor>},
             {"amp-cabinet","Amp & Cabinet Lab","Guitar",&make<AmpCabinetProcessor>},

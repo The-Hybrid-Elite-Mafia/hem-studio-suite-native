@@ -45,7 +45,8 @@ int main(int argc, char** argv) {
         const juce::File out = argc > 1 ? juce::File(juce::String(argv[1])) : renderDir.isNotEmpty() ? juce::File(renderDir) : juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("hem-faceplates");
         out.createDirectory();
         struct Case { const char* id; const char* type; };
-        for (const auto& c : std::array<Case, 4>{{{"vocal-de-reverb", "VOCAL_DE_REVERB"}, {"sipa", "SIPA"}, {"transient", "TRANSIENT"}, {"breath-mouth-control", "BREATH_MOUTH_CONTROL"}}}) {
+        // S.I.P.A., Transient and Breath / Mouth Control are back on their original ChatGPT faceplates (0.12.2).
+        for (const auto& c : std::array<Case, 1>{{{"vocal-de-reverb", "VOCAL_DE_REVERB"}}}) {
             auto processor = hem::PluginRegistry::create(c.id);
             require(processor != nullptr, juce::String(c.id) + " not registered");
             require(dynamic_cast<hem::StudioFaceplateProcessor*>(processor.get()) != nullptr, juce::String(c.id) + " is not the new faceplate processor");
