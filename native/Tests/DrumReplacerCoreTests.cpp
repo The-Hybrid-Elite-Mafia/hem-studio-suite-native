@@ -84,12 +84,44 @@ int main(){try{
                 const double drum=kind==0?std::sin(55*w)*std::exp(-t*25):kind==1?std::sin(80*w)*std::exp(-t*40)
                     :kind==2?.5*std::sin(190*w)*std::exp(-t*30)+.6*noise*std::exp(-t*25):kind==3?std::sin(45*w)*std::exp(-t*5)
                     :(.6*std::sin(110*w)+.4*std::sin(171*w))*std::exp(-t*9);
-                left[size_t(at*fs)+i]+=float(.7*drum);
+                const double end=t<.4?1:.5+.5*std::cos(62.83185307179586*(t-.4)); // a drum cut off dead is a click, and a click is a hit
+                left[size_t(at*fs)+i]+=float(.7*end*drum);
             }
             right=left;Parameters setting;setting.sensitivity=sensitivity;
             counter.process(left.data(),right.data(),int(left.size()),setting);
             require(counter.telemetryOnAudioThread().acceptedHits==uint64_t(hits),"One drum hit must count once");
         }
+    }
+    // Fast rolls on drums that still ring, down to -30 dB, and hi-hats leaking in between: every hit once, nothing else.
+    // Before 0.12.4 the tom counted 31 extra at 125 ms and missed 22 of 32 at 83 ms, the 808 missed 13 at 63 ms.
+    {
+        std::vector<float> tick(64,.5f);int wrong=0,cases=0;std::uint32_t random=99;
+        const auto noise=[&]{random=random*1664525u+1013904223u;return double(random)/2147483648.-1;};
+        for(double fs:{44100.,48000.,96000.})for(int kind=0;kind<4;++kind)for(double gap:{.5,.25,.125,.083,.063})for(int quiet=0;quiet<2;++quiet)for(int hats=0;hats<2;++hats) {
+            constexpr int count=32;Bank one{};one[0]={tick.data(),nullptr,int(tick.size()),fs};Core counter;require(counter.prepare(fs,one),"Roll prepare");
+            std::vector<float> left(size_t((count*gap+.5)*fs)),right;const double level=quiet?.0316:.8,pi2=6.283185307179586;
+            for(int hit=0;hit<count;++hit)for(size_t i=0,at=size_t((.1+hit*gap)*fs);i<size_t(fs*.9)&&at+i<left.size();++i) {
+                const double t=double(i)/fs,end=t<.6?1:.5+.5*std::cos(.5*pi2*(t-.6)/.3);
+                const auto glide=[&](double from,double to,double speed){return pi2*(to*t+(from-to)*(1-std::exp(-t*speed))/speed);};
+                const double drum=kind==0?(std::sin(glide(130,90,12))+.4*std::sin(glide(205,143,12)))/1.3*std::exp(-t*6)*std::min(1.,t/.002) // low tom
+                    :kind==1?(std::sin(pi2*110*t)+.8*std::sin(pi2*121*t)+.4*std::sin(pi2*175*t))/2*std::exp(-t*5)*std::min(1.,t/.003) // two heads beating
+                    :kind==2?std::sin(glide(110,45,25))*std::exp(-t*2.5)*std::min(1.,t/.002) // long 808
+                    :std::sin(glide(160,50,30))*std::exp(-t*9)*std::min(1.,t/.001);
+                left[at+i]+=float(level*end*drum);
+            }
+            if(hats)for(int hit=0;hit<count;++hit) {
+                std::array<double,3> low{};const double k=1-std::exp(-pi2*5000/fs);
+                for(size_t i=0,at=size_t((.1+(hit+.5)*gap)*fs);i<size_t(fs*.05)&&at+i<left.size();++i) {
+                    double x=noise();for(auto& v:low){v+=k*(x-v);x-=v;}left[at+i]+=float(level*.05*1.6*x*std::exp(-60*double(i)/fs));
+                }
+            }
+            right=left;Parameters setting;setting.sensitivity=quiet?.7f:.5f;
+            counter.process(left.data(),right.data(),int(left.size()),setting);
+            const auto found=counter.telemetryOnAudioThread().acceptedHits;++cases;
+            if(found!=uint64_t(count)){++wrong;std::cerr<<"roll kind "<<kind<<" gap "<<gap<<" quiet "<<quiet<<" hats "<<hats<<" rate "<<fs<<": "<<found<<" of "<<count<<"\n";}
+        }
+        std::cout<<"rolls: "<<cases-wrong<<" of "<<cases<<" exact\n";
+        require(wrong==0,"A drum roll must count every hit once");
     }
     std::cout<<"PASS Drum core: dry/wet latency, stereo layers, missing/valid solo, linked velocity, retrigger boundaries, block partition, resource/input rejection\n";return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

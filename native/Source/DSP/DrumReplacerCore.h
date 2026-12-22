@@ -107,6 +107,14 @@ public:
         dry_.swap(dry);events_.swap(events);rate_=rate;bank_=samples;
         slew_=float(1.0-std::exp(-1.0/(rate*.005)));
         rise_=float(std::exp(1.0/(rate*.150)));followed_=0;
+        midMemory_=float(std::exp(-1.0/rate));
+        midShape_=1-std::exp(-6.283185307179586*1000/rate);
+        const double angle=6.283185307179586*400/rate,cosine=std::cos(angle);
+        const std::array<double,2> butterworth{{.5411961,1.3065630}}; // two stages, 24 dB per octave
+        for (size_t k=0;k<2;++k) {
+            const double alpha=std::sin(angle)/(2*butterworth[k]),a0=1+alpha;
+            edgeShape_[k]={(1+cosine)/2/a0,-2*cosine/a0,(1-alpha)/a0};
+        }
         fadeSamples_=std::max(1,int(std::ceil(rate*.001)));
         prepared_=true;reset();return true;
     }
@@ -118,7 +126,9 @@ public:
     void reset() noexcept {
         voices_={};tails_={};std::fill(dry_.begin(),dry_.end(),Stereo{});
         std::fill(events_.begin(),events_.end(),Event{});
-        cursor_=0;refractory_=0;level_=0;valley_=0;attack_=0;serial_=0;parametersReady_=false;
+        cursor_=0;refractory_=0;level_=0;valley_=0;attack_=0;serial_=0;
+        edgeFilter_={};midFilter_={};edgeLevel_=edgeValley_=midLevel_=midValley_=midPeak_=hitMid_=hitPeak_=0;roundHit_=false;
+        parametersReady_=false;
         meters_={};mix_=0;output_=1;levels_.fill(0);
         history_.reset(rate_);historyWidth_=uint32_t(std::ceil(rate_*.005));historyBin_={};historyBinSamples_=0;inputSamples_=0;
     }
@@ -136,7 +146,7 @@ public:
         const float db=thresholdDb(p.sensitivity),threshold=gain(db);
         const auto retrigger=std::max(1,int(std::ceil(rate_*bound(p.retriggerMs,1,500,40)*.001)));
         if (retrigger!=followed_) { // a RETRIGGER under 40 ms asks for faster hits: the follower keeps up with it
-            followed_=retrigger;
+            followed_=retrigger;levelOnly_=retrigger<rate_*.010;
             fall_=float(std::exp(-1.0/std::min(rate_*.040,double(retrigger))));
             attackSamples_=std::max(1,std::min(retrigger,int(std::ceil(rate_*.012))));
         }
@@ -158,20 +168,38 @@ public:
             bool accepted=false;
             meters_.detectorPeak=std::max(meters_.detectorPeak,peak);
             if (refractory_>0) --refractory_;
-            // One drum hit = one trigger. A hit is a rise out of what is still ringing, not every swing of the
-            // waveform: level_ rides over the swings (it falls with a 40 ms time constant, so the swings of a
-            // 30 Hz tone stay inside 4 dB), valley_ is the lowest it has been since the last hit, and while a hit
-            // is still building up (12 ms) that lowest point moves along with it.
-            const bool rises=valley_<threshold*.5f || peak>=valley_*newHitRatio;
+            // One drum hit = one trigger. level_ rides over the swings of the waveform (it falls with a 40 ms time
+            // constant, so the swings of a 30 Hz tone stay inside 4 dB), valley_ is the lowest it has been since the
+            // last hit, and while a hit is still building up (12 ms) that lowest point moves along with it.
+            // Level alone cannot find a hit under a drum that still rings, and takes the beating of two tom tones for
+            // hits. What only a hit has is its edge: energy above 400 Hz (edge) and just above it (mid, 400 to 1000 Hz,
+            // which a hi-hat leaking into the track barely has). Both must jump, and mid must stand up against what
+            // the last hits had there. A drum with a round start and no edge (roundHit_) is still judged by level,
+            // and so is everything when RETRIGGER is under 10 ms: faster than an edge can be told from its neighbour.
+            const float edgeLeft=edgeFilter_[0].tick(input.l,edgeShape_),edgeRight=edgeFilter_[1].tick(input.r,edgeShape_);
+            const float edge=std::max(std::abs(edgeLeft),std::abs(edgeRight));
+            const float mid=std::max(std::abs(midFilter_[0].tick(edgeLeft,midShape_)),std::abs(midFilter_[1].tick(edgeRight,midShape_)));
+            edgeLevel_=std::max(edge,edgeLevel_*fall_);midLevel_=std::max(mid,midLevel_*fall_);
+            const bool sharp=((edgeLevel_>=edgeValley_*newHitRatio && midLevel_>=midValley_*midRatio) || midLevel_>=midValley_*midAlone)
+                && midLevel_>=level_*midFloor && midLevel_>=midPeak_*midShare;
+            const bool rises=roundHit_||levelOnly_?valley_<threshold*.5f||peak>=valley_*newHitRatio:sharp||peak>=valley_*bigRatio;
             level_=std::max(peak,level_*fall_);
             if (rises && attack_==0 && refractory_==0 && peak>=threshold) {
                 // The event and original audio cross exactly the same fixed
                 // 3 ms ring. Strength is onset peak, not sample normalization.
                 events_[cursor_]={true,1-velocity+velocity*std::min(1.0f,peak)};
-                valley_=level_;attack_=attackSamples_;refractory_=retrigger;++meters_.acceptedHits;accepted=true;
+                valley_=level_;attack_=attackSamples_;refractory_=retrigger;midPeak_=midLevel_;hitMid_=mid;hitPeak_=peak;++meters_.acceptedHits;accepted=true;
             }
-            if (attack_>0) {--attack_;valley_=level_;}
-            else valley_=std::min(valley_*rise_+1.0e-9f,level_);
+            if (attack_>0) {
+                valley_=level_;edgeValley_=edgeLevel_;midValley_=midLevel_;
+                midPeak_=std::max(midPeak_,midLevel_);hitMid_=std::max(hitMid_,mid);hitPeak_=std::max(hitPeak_,peak);
+                if (--attack_==0) roundHit_=hitMid_<hitPeak_*roundShare;
+            }
+            else {
+                valley_=std::min(valley_*rise_+1.0e-9f,level_);
+                edgeValley_=std::min(edgeValley_*rise_+1.0e-9f,edgeLevel_);midValley_=std::min(midValley_*rise_+1.0e-9f,midLevel_);
+            }
+            midPeak_*=midMemory_;
             recordDetection(input,peak,db,accepted);
             if (due.hit) for (int k=0;k<4;++k)
                 if (usable[k]&&(!anySolo||p.solo[k])) start(k,due.velocity);
@@ -198,6 +226,23 @@ public:
     }
 private:
     struct Stereo {float l=0,r=0;};
+    struct HighPassStage {double b=0,a1=0,a2=0;};
+    using HighPassShape=std::array<HighPassStage,2>;
+    struct HighPass {
+        std::array<std::array<double,2>,2> z{};
+        float tick(double x,const HighPassShape& shape) noexcept {
+            for (size_t k=0;k<2;++k) {
+                const auto& c=shape[k];const double y=c.b*x+z[k][0];
+                z[k][0]=settled(-2*c.b*x-c.a1*y+z[k][1]);z[k][1]=settled(c.b*x-c.a2*y);x=y;
+            }
+            return float(x);
+        }
+    };
+    struct LowPass {
+        std::array<double,2> z{};
+        float tick(double x,double amount) noexcept {for (auto& v:z) {v=settled(v+amount*(x-v));x=v;}return float(x);}
+    };
+    static double settled(double x) noexcept {return std::abs(x)<1.0e-25?0:x;} // no denormals in silence
     struct Event {bool hit=false;float velocity=0;};
     struct Voice {const SampleView* sample=nullptr;int position=0,layer=0;float velocity=0;uint64_t serial=0;};
     struct Tail {Voice voice{};int remaining=0;};
@@ -247,6 +292,14 @@ private:
     size_t cursor_=0;
     double rate_=0;
     static constexpr float newHitRatio=1.6f; // 4 dB above the lowest point since the last hit
+    static constexpr float bigRatio=4;       // 12 dB of level is a hit with or without an edge
+    static constexpr float midRatio=1.4f,midAlone=2.f,midFloor=.0005f; // 3 dB with the edge, 6 dB without; -66 dB under the level
+    static constexpr float midShare=.3f;     // of the last hits' mid, which fades with a 1 s time constant
+    static constexpr float roundShare=.0025f; // under -52 dB of mid in a hit: it has no edge
+    std::array<HighPass,2> edgeFilter_{};HighPassShape edgeShape_{};
+    std::array<LowPass,2> midFilter_{};double midShape_=0;
+    float edgeLevel_=0,edgeValley_=0,midLevel_=0,midValley_=0,midPeak_=0,midMemory_=0,hitMid_=0,hitPeak_=0;
+    bool roundHit_=false,levelOnly_=false;
     int refractory_=0,fadeSamples_=1,attack_=0,attackSamples_=1,followed_=0;
     float level_=0,valley_=0,fall_=0,rise_=1;
     float slew_=0,mix_=0,output_=1;

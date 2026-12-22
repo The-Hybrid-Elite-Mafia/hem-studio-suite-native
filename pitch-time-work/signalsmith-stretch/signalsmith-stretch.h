@@ -586,6 +586,10 @@ private:
 	std::vector<Sample> energy, smoothedEnergy;
 	struct PitchMapPoint {
 		Sample inputBin, freqGrad;
+		// HEM: how far the nearest peak moves, in bands. The map slides from one peak's move to the next between them,
+		// so the skirts of a tone were read from slightly off and turned at slightly the wrong speed: an octave down
+		// landed 7 to 22 cents flat on low notes. All bands of a tone now turn with the tone.
+		Sample shift = 0;
 	};
 	std::vector<PitchMapPoint> outputMap;
 	
@@ -653,7 +657,7 @@ private:
 					bin.output = _impl::mul(bin.output, rot);
 					// HEM: when shifting pitch, the input is read between bands. Each band turns by its own amount
 					// here, so blending two turned bands gave a slightly wrong turn (low notes up to 18 cents
-					// sharp). There the exact turn for the position read is applied after blending instead.
+					// sharp). There the exact turn of the nearest peak is applied after blending instead.
 					if (!blockProcess.mappedFrequencies) bin.prevInput = _impl::mul(bin.prevInput, rot);
 					rot = _impl::mul(rot, rotStep);
 				}
@@ -716,7 +720,7 @@ private:
 				Complex prevInput = getFractional<&Band::prevInput>(c, lowIndex, fracIndex);
 				Complex freqTwist = _impl::mul<true>(prediction.input, prevInput);
 				if (blockProcess.mappedFrequencies && blockProcess.newSpectrum) { // HEM: see the note on .prevInput above
-					freqTwist = _impl::mul(freqTwist, std::polar(Sample(1), -bandToFreq(mapPoint.inputBin)*stft.defaultInterval()*Sample(2*M_PI)));
+					freqTwist = _impl::mul(freqTwist, std::polar(Sample(1), -bandToFreq(b - mapPoint.shift)*stft.defaultInterval()*Sample(2*M_PI)));
 				}
 				Complex phase = _impl::mul(outputBin.output, freqTwist);
 				outputBin.output = phase/(std::max(prevEnergy, prediction.energy) + noiseFloor);
@@ -918,7 +922,7 @@ private:
 		}
 		Sample bottomOffset = peaks[0].input - peaks[0].output;
 		for (int b = 0; b < std::min(bands, static_cast<int>(std::ceil(peaks[0].output))); ++b) {
-			outputMap[b] = {b + bottomOffset, 1};
+			outputMap[b] = {b + bottomOffset, 1, -bottomOffset};
 		}
 		// Interpolate between points
 		for (size_t p = 1; p < peaks.size(); ++p) {
@@ -937,12 +941,12 @@ private:
 				Sample gradH = 6*r*(1 - r);
 				Sample gradB = 1 + gradH*gradScale;
 				
-				outputMap[b] = {outB, gradB};
+				outputMap[b] = {outB, gradB, r < Sample(0.5) ? -outOffset : next.output - next.input};
 			}
 		}
 		Sample topOffset = peaks.back().input - peaks.back().output;
 		for (int b = std::max(0, static_cast<int>(peaks.back().output)); b < bands; ++b) {
-			outputMap[b] = {b + topOffset, 1};
+			outputMap[b] = {b + topOffset, 1, -topOffset};
 		}
 	}
 

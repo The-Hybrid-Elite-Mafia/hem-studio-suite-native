@@ -26,6 +26,18 @@ for(double sr:{44100.,48000.,96000.,192000.})for(auto strategy:{Strategy::tonal,
  double best=0,at=0;for(double cents=-60;cents<=60;cents+=1){const double e=level(cents);if(e>best){best=e;at=cents;}}
  worst=std::max(worst,std::abs(at));require(std::abs(at)<=3,"shifted low note is in tune within 3 cents");}
 std::cout<<"low notes: at most "<<worst<<" cents off\n";}
+// Down an octave, and notes with overtones (0.12.3: plain 55 Hz 15 to 22 cents flat, a rich 82 Hz 19 flat in Tonal).
+{double worst=0;for(auto strategy:{Strategy::tonal,Strategy::rhythmic,Strategy::mixed})for(double pitch:{-12.,-7.,7.,12.})for(double note:{55.,82.4,110.,220.})for(int partials:{1,8}){
+ // A window has to be long enough to hold the overtones apart: that is what Tonal is for.
+ if(partials>1&&(strategy!=Strategy::tonal||note<80)&&!(strategy==Strategy::mixed&&note>200))continue;
+ Settings low;low.channels=1;low.strategy=strategy;low.pitchSemitones=pitch;std::vector<float> x(72000);
+ for(size_t i=0;i<x.size();++i)for(int h=1;h<=partials;++h)x[i]+=float(.2/h*std::sin(2*3.141592653589793*note*h*double(i)/48000+h*h));
+ const auto y=go(low,x);require(y.result.status==Result::Status::complete,"octave down render");
+ for(int h=1;h<=std::min(partials,3);++h){const double want=note*h*std::pow(2.,pitch/12);
+  const auto level=[&](double cents){const double w=2*3.141592653589793*want*std::pow(2.,cents/1200)/48000;double re=0,im=0;for(int i=0;i<48000;++i){const double window=.5-.5*std::cos(2*3.141592653589793*i/48000);re+=window*y.output[size_t(i+12000)]*std::cos(w*i);im+=window*y.output[size_t(i+12000)]*std::sin(w*i);}return re*re+im*im;};
+  double best=0,at=0;for(double cents=-30;cents<=30;cents+=2){const double e=level(cents);if(e>best){best=e;at=cents;}}
+  worst=std::max(worst,std::abs(at));}}
+std::cout<<"octave down and overtones: at most "<<worst<<" cents off\n";require(worst<=2,"an octave down is in tune within 2 cents");}
 Settings s;for(int n:{1,17,257,513,1057})for(double ratio:{.5,1.,2.}){s.durationRatio=ratio;std::vector<float>x(n);x.back()=.5f;auto y=go(s,x);require(y.result.status==Result::Status::complete,"short drain");require(y.output.size()==size_t(std::llround(n*ratio)),"short size");}
 s.durationRatio=1;std::vector<float>x(48000);auto y=go(s,x);for(float a:y.output)require(a==0,"silence");x[100]=std::numeric_limits<float>::quiet_NaN();require(go(s,x).result.status==Result::Status::nonFinite,"nan rejected");
 int calls=0;auto r=render(s,48000,[&](auto,float* const*,int){++calls;return true;},[](auto,int){return true;},[]{return true;});require(r.status==Result::Status::cancelled&&calls==0,"cancel before IO");
