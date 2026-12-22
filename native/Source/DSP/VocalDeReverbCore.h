@@ -87,7 +87,9 @@ public:
             input[0][w] = .5f * (xl + xr); input[1][w] = .5f * (xl - xr);
             dry[0][w] = xl; dry[1][w] = xr;
             ++position;
-            if (++hopCounter >= hop) { hopCounter = 0; if (position >= uint64_t(size)) processFrame(); }
+            // From the first hop on, with silence before the start: otherwise the first `size` samples fade in.
+            // (size is a power of two, so ring positions before zero wrap correctly.)
+            if (++hopCounter >= hop) { hopCounter = 0; processFrame(); }
             // Output for sample (position - size): no later frame covers it, so its slot is final.
             const size_t read = size_t(position % uint64_t(size));
             const float m = accumulator[0][read], s = accumulator[1][read];

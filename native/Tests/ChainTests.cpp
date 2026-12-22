@@ -23,7 +23,7 @@ int main(){juce::ScopedJuceInitialiser_GUI init;try{
  }
 
  for(const auto& entry:hem::PluginRegistry::entries()){
- if(entry.monitoringOnly)continue;
+ if(entry.monitoringOnly)continue; if(!entry.realtimeInsert){bool refused=false;try{chain.stageNode(entry.create(),96000,block,chain.slotLatency());}catch(const std::invalid_argument&){refused=true;}require(refused,"Offline operation entered a track insert");continue;}
  require(chain.publish(0,chain.stageNode(entry.create(),96000,block,chain.slotLatency())),"Registry insert rejected");
  chain.bypass(0,false);render(80);auto old=chain.collectRetired(0);old.reset();
  require(chain.activeProcessor(0)!=nullptr,"Finishing processor missing");
