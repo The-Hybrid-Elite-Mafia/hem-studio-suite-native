@@ -47,7 +47,7 @@ public:
     void reset() noexcept {
         std::fill(dry_.begin(),dry_.end(),Pair{});
         std::fill(estimate_.begin(),estimate_.end(),Pair{});
-        position_=0;modelAge_={-1,-1};work_=workReserve_;suppress_={};suppressLevel_={};skipUntil_={};
+        position_=0;modelAge_={-1,-1};work_=workReserve_;suppress_={};suppressLevel_={};skipUntil_={};level_={};practice_={};nextPractice_={};deep_={};left_={1,1};
         clips_=repairs_=skips_=0;
         amount_.reset(rate_,settings_.amount*0.01f);
         output_.reset(rate_,gain(settings_.output));
@@ -86,8 +86,10 @@ public:
             const auto when=position_-delay_;
             Pair dry{},wet{},delta{};
             if(when>=0) {
-                for(std::size_t channel=0;channel<2;++channel)
+                for(std::size_t channel=0;channel<2;++channel) {
+                    if(settings_.algorithm==1) practise(when,channel,threshold,maximum);
                     inspect(when,channel,threshold,maximum,settings_.algorithm);
+                }
                 dry=dry_[slot(when)];
             }
             const double amount=amount_.next(),out=output_.next(),enabled=enabled_.next();
@@ -164,7 +166,7 @@ private:
         // peak is never enough to infer clipping.
         if(flat(sample(start-1,c),level)||!flat(sample(start+1,c),level)||
            !flat(sample(start+2,c),level)) return;
-        ++clips_;
+        ++clips_;level_[c]=std::abs(level);
         int length=3;
         while(length<=maximum&&flat(sample(start+length,c),level)) ++length;
         if(length>maximum) {
@@ -270,9 +272,77 @@ private:
             right=std::max(right,std::abs(sample(start+length-1+j,c)-sample(start+length+j,c)));
         }
         if(p-y0>3*left||p-y1>3*right||!predicted(start,length,c,sign,p)) return false;
+        const double share=trust(c,start,length,sign,p);
+        if(share<leastTrust) return false;
         for(int k=0;k<length;++k)
-            estimate_[slot(start+k)][c]=boundedFloat(sign*std::max(std::abs(sample(start+k,c)),patch_[static_cast<std::size_t>(k)]));
+            estimate_[slot(start+k)][c]=boundedFloat(sign*(p+share*std::max(0.,patch_[static_cast<std::size_t>(k)]-p)));
         return true;
+    }
+    // How much of a predicted peak to believe. In music that was squashed before it was clipped the real peaks are far
+    // lower than the sound around them suggests, and a full repair ends further from the song than the clip was. So the
+    // predictor is tried all the time on peaks that were NOT clipped, where the answer is known (practise), and a real
+    // clip gets the share it got right there. Without any practice yet, only a sound the model describes well (steady
+    // tones) is repaired, as far as the slopes at the edges carry.
+    double trust(std::size_t c,std::int64_t start,int length,double sign,double p) const noexcept {
+        const auto& high=practice_[c][0];const auto& low=practice_[c][1];
+        // a fifth is believed before there is any practice; lower peaks set the start, high ones decide
+        const auto learned=[](const Practice& known,double first,double peaks){
+            const double typical=known.count>0?std::max(known.predicted/known.count,1.e-12):1;
+            return std::clamp((known.cross+first*peaks*typical)/(known.predicted+peaks*typical),0.,1.);};
+        const double plain=learned(high,learned(low,0.2,3),8);
+        const double cross=high.cross+low.cross,guessed=high.predicted+low.predicted,real=high.truth+low.truth;
+        const double fit=high.count+low.count>=3?cross*cross/std::max(guessed*real,1.e-30):0;
+        const double exact=std::clamp((fit-0.92)/0.06,0.,1.);
+        double top=0;
+        for(int k=0;k<length;++k) top=std::max(top,patch_[static_cast<std::size_t>(k)]-p);
+        const auto edge=[&](int side){const auto t=side<0?start-1:start+length;
+            return std::max(p-sample(t,c)*sign,(sample(t,c)-sample(t+side,c))*sign);};
+        const double slope=std::max(0.,std::min(edge(-1),edge(1)));
+        // Hits its practice peaks within a few percent: believed in full. Otherwise half of what it learned, and no more
+        // than the slopes at the edges can carry.
+        double share=0.5*plain; // the clipped peaks are the highest ones, squashed more than those it practised on
+        if(top>0) share=std::min(share,0.75*slope*(length+1)/4/top);
+        share+=exact*(plain-share);
+        const double unexplained=std::log10(std::max(left_[c],1.e-12));
+        double sure=(-5-unexplained)/2;
+        if(high.count+low.count==0) {
+            // no more than a curve that leaves the clip as steeply as the sound goes in and out of it
+            const auto climb=[&](int side,int k){const auto t=(side<0?start-1:start+length)+side*k;
+                return (sample(t,c)-sample(t+side,c))*sign;};
+            const double steep=std::min(2*climb(-1,0)-climb(-1,1),2*climb(1,0)-climb(1,1));
+            sure=std::min((-2.4-unexplained)/0.7,top>0?steep*(length+1)/4/top:0.);
+        }
+        sure=std::clamp(sure,0.,1.);
+        return share+(1-share)*sure;
+    }
+    void practise(std::int64_t start,std::size_t c,double threshold,int maximum) noexcept {
+        if(rate_<16000||start<3||start<nextPractice_[c]||work_<workReserve_*0.5) return;
+        const double p=level_[c]>0?level_[c]:threshold,here=sample(start,c),before=sample(start-1,c);
+        const double sign=here>0?1:-1;
+        if(here*sign<0.3*p||before*sign>=here*sign) return;
+        // the peak this half wave is climbing to
+        double top=here*sign;
+        for(int k=1;k<=maximum;++k) { const double x=sample(start+k,c)*sign;if(x<=0) break;top=std::max(top,x); }
+        const double limit=top*(deep_[c]?0.75:0.9);
+        if(top<0.4*p||top>=p-tolerance(p)||here*sign<limit||before*sign>=limit) return;
+        int length=1;
+        while(length<=maximum&&sample(start+length,c)*sign>=limit) ++length;
+        if(length<3||length>maximum) return;
+        const std::size_t which=top>=0.8*p?0:1;
+        nextPractice_[c]=start+static_cast<std::int64_t>(rate_*(which==0?0.005:0.02));deep_[c]=!deep_[c];
+        const auto model=filter_[c];const auto age=modelAge_[c];const auto left=left_[c];
+        modelAge_[c]=-1;
+        if(predicted(start,length,c,sign,limit)) {
+            auto& known=practice_[c][which];
+            double cross=0,square=0,truth=0;
+            for(int k=0;k<length;++k) {
+                const double guess=std::max(0.,patch_[static_cast<std::size_t>(k)]-limit)/top,real=(sample(start+k,c)*sign-limit)/top;
+                cross+=guess*real;square+=guess*guess;truth+=real*real;
+            }
+            known.cross=known.cross*0.995+cross;known.predicted=known.predicted*0.995+square;
+            known.truth=known.truth*0.995+truth;known.count=known.count*0.995+1;
+        }
+        filter_[c]=model;modelAge_[c]=age;left_[c]=left;
     }
     // The sound around the clip as an autoregressive model (Burg), and the clipped samples as the values that
     // fit that model best with everything known around them (least squares). Other clips in reach are solved
@@ -340,6 +410,7 @@ private:
         double power=0;
         for(int i=0;i<total_;++i) { const auto k=static_cast<std::size_t>(i);forward_[k]=backward_[k]=sound_[k];power+=static_cast<double>(sound_[k])*sound_[k]; }
         if(power<1.e-12) return false;
+        double left=1; // the part of the sound the model cannot predict
         for(int m=1;m<=order;++m) {
             // backward_[i] belongs to sample i+m-1 here, so nothing has to be moved between orders.
             float* f=forward_.data()+m;float* b=backward_.data();
@@ -357,6 +428,7 @@ private:
             const float kf=static_cast<float>(k);
             previous=a;
             for(int j=1;j<=m;++j) a[static_cast<std::size_t>(j)]=previous[static_cast<std::size_t>(j)]+k*previous[static_cast<std::size_t>(m-j)];
+            left*=std::max(0.,1-k*k);
             for(int j=0;j<n;++j) { const float x=f[j],y=b[j];f[j]=x+kf*y;b[j]=y+kf*x; }
         }
         for(int lag=0;lag<=maximumOrder;++lag) {
@@ -364,6 +436,7 @@ private:
             for(int i=0;i+lag<=maximumOrder;++i) sum+=a[static_cast<std::size_t>(i)]*a[static_cast<std::size_t>(i+lag)];
             filter_[c][static_cast<std::size_t>(lag)]=sum;
         }
+        left_[c]=left;
         return true;
     }
     // Solve for the clipped samples (Cholesky; samples further apart than the model's order do not meet).
@@ -415,6 +488,12 @@ private:
         repairPeak.store(correctionPeak,std::memory_order_relaxed);
         activity.store(active,std::memory_order_relaxed);
     }
+    struct Practice { double cross=0,predicted=0,truth=0,count=0; };
+    static constexpr double leastTrust=0.05;
+    std::array<std::array<Practice,2>,2> practice_{};
+    std::array<double,2> level_{},left_{{1,1}};
+    std::array<std::int64_t,2> nextPractice_{};
+    std::array<bool,2> deep_{};
     static constexpr int maximumOrder=48,maximumUnknown=96,modelHold=240;
     static constexpr double workPerSecond=6.0e8;
     double work_=0,workReserve_=0,workPerSample_=0;

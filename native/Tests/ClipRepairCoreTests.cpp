@@ -341,11 +341,51 @@ void invalidInputsAndAllocationSafety() {
     require(allocationProbe::count.load()==0,"process, observer integration, parameter changes and reset allocate nothing");
     require(observed==400*512,"allocation stress processed every frame");
 }
+// A repair that does not help must leave the sound alone. Music squashed first (tanh) and then clipped has much lower
+// real peaks than the sound around them suggests: 0.12.3 made the gliding sounds here up to 10 dB worse and counted
+// them as repaired.
+void squashedMusicIsNotMadeWorse() {
+    const double rate=48000,pi2=2*hem::pi;const std::size_t n=48000*3;
+    std::uint32_t seed=7;const auto noise=[&]{seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;return seed/2147483648.-1;};
+    std::array<std::vector<double>,4> songs;
+    for(auto& song:songs) song.assign(n,0);
+    for(std::size_t i=0;i<n;++i) {
+        const double t=i/rate,beat=std::fmod(t,.35),back=std::fmod(t+.175,.35),hat=std::fmod(t,.0875);
+        const double kick=std::sin(pi2*(50*beat+110./30*(1-std::exp(-30*beat))))*std::exp(-7*beat);
+        const double snare=(.6*noise()*std::exp(-18*back)+.5*std::sin(pi2*190*back)*std::exp(-20*back))*(t>.175);
+        double bass=0,chord=0;
+        for(int h=1;h<8;++h) { bass+=std::sin(pi2*55*h*t+h)/h;for(double f:{220.,277.,330.}) chord+=std::sin(pi2*f*h*t+h)/h; }
+        songs[0][i]=.9*kick+.7*snare+.25*noise()*std::exp(-60*hat)+.35*bass;                       // drum and bass
+        songs[1][i]=songs[0][i]+.2*chord;                                                           // busy mix
+        const double fall=std::fmod(t,.25);
+        songs[2][i]=std::sin(pi2*300*t+6*std::sin(pi2*70*t));                                       // growling synth
+        songs[3][i]=std::sin(pi2*(200*fall+250*(1-std::exp(-12*fall))))*std::exp(-2*fall);          // falling sweeps
+    }
+    int improved=0,cases=0,worse=0;
+    for(std::size_t song=0;song<songs.size();++song) for(double drive:{0.,2.,3.}) for(double over:{1.,2.,3.}) {
+        double loudest=0;for(double x:songs[song]) loudest=std::max(loudest,std::abs(x));
+        const float top=static_cast<float>(.99*std::pow(10.,-over/20));
+        std::vector<float> clean(n),cut(n);
+        for(std::size_t i=0;i<n;++i) {
+            const double x=.99*songs[song][i]/loudest;
+            clean[i]=static_cast<float>(drive>0?.99*std::tanh(drive*x)/std::tanh(drive*.99):x);cut[i]=std::clamp(clean[i],-top,top);
+        }
+        Settings s;s.threshold=static_cast<float>(-over-.6);s.amount=100;s.interpolationLength=4;
+        const auto out=run(cut,cut,rate,s);
+        double before=0,after=0;const auto late=out.left.size()-n;
+        for(std::size_t i=0;i<n;++i) { before+=std::pow(double(cut[i])-clean[i],2);after+=std::pow(double(out.left[i+late])-clean[i],2); }
+        const double change=10*std::log10(after/before);++cases;improved+=change<-.1;
+        std::printf("song %d drive %.0f clipped %.0f dB: %+.2f dB\n",static_cast<int>(song),drive,over,change);
+        worse+=change>.5;
+    }
+    require(worse==0,"a repair never leaves squashed music further from the song than the clip did");
+    require(improved>=cases*2/3,"most of these repairs still help");
+}
 } // namespace
 
 int main() {
     const auto began=std::chrono::steady_clock::now();
-    neutralityAndLatency();knownCleanMse();severalTones();preserveUnclippedAndTransients();
+    neutralityAndLatency();knownCleanMse();severalTones();squashedMusicIsNotMadeWorse();preserveUnclippedAndTransients();
     parametersAndConservativeSkips();observerAndStereoIsolation();rampsPartitionAndReset();invalidInputsAndAllocationSafety();
     const auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count();
     std::printf("ClipRepairCore: %d checks passed in %.3f seconds\n",checks,elapsed);
