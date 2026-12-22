@@ -18,6 +18,14 @@ for(double sr:{44100.,48000.,96000.,192000.})for(auto strategy:{Strategy::tonal,
  s.durationRatio=1;s.pitchSemitones=0;s.preserveFormants=false;auto y=go(s,x);double err=0,energy=0;for(size_t i=0;i<x.size();++i){err+=std::pow(y.output[i]-x[i],2);energy+=x[i]*x[i];}require(err/energy<.005,"neutral alignment");
  std::cout<<"rate "<<sr<<" strategy "<<int(strategy)<<" latency "<<y.result.inputLatency<<"+"<<y.result.outputLatency<<" neutral relative error "<<err/energy<<"\n";
 }
+// Low notes land on the note (the 2026-12 audit measured +18 cents at 110 Hz, +7 semitones).
+{double worst=0;for(auto strategy:{Strategy::tonal,Strategy::rhythmic,Strategy::mixed})for(double pitch:{-5.,3.,7.,12.})for(double note:{82.4,110.,146.8,220.,440.}){
+ Settings low;low.channels=1;low.strategy=strategy;low.pitchSemitones=pitch;std::vector<float> x(72000);for(size_t i=0;i<x.size();++i)x[i]=float(.3*std::sin(2*3.141592653589793*note*double(i)/48000));
+ const auto y=go(low,x);require(y.result.status==Result::Status::complete,"low note render");const double want=note*std::pow(2.,pitch/12);
+ auto level=[&](double cents){const double w=2*3.141592653589793*want*std::pow(2.,cents/1200)/48000;double re=0,im=0;for(int i=0;i<48000;++i){const double window=.5-.5*std::cos(2*3.141592653589793*i/47999.);re+=window*y.output[size_t(i+12000)]*std::cos(w*i);im+=window*y.output[size_t(i+12000)]*std::sin(w*i);}return re*re+im*im;};
+ double best=0,at=0;for(double cents=-60;cents<=60;cents+=1){const double e=level(cents);if(e>best){best=e;at=cents;}}
+ worst=std::max(worst,std::abs(at));require(std::abs(at)<=3,"shifted low note is in tune within 3 cents");}
+std::cout<<"low notes: at most "<<worst<<" cents off\n";}
 Settings s;for(int n:{1,17,257,513,1057})for(double ratio:{.5,1.,2.}){s.durationRatio=ratio;std::vector<float>x(n);x.back()=.5f;auto y=go(s,x);require(y.result.status==Result::Status::complete,"short drain");require(y.output.size()==size_t(std::llround(n*ratio)),"short size");}
 s.durationRatio=1;std::vector<float>x(48000);auto y=go(s,x);for(float a:y.output)require(a==0,"silence");x[100]=std::numeric_limits<float>::quiet_NaN();require(go(s,x).result.status==Result::Status::nonFinite,"nan rejected");
 int calls=0;auto r=render(s,48000,[&](auto,float* const*,int){++calls;return true;},[](auto,int){return true;},[]{return true;});require(r.status==Result::Status::cancelled&&calls==0,"cancel before IO");

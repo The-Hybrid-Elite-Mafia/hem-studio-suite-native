@@ -106,6 +106,7 @@ public:
         std::vector<Event> events(size_t(delay),Event{});
         dry_.swap(dry);events_.swap(events);rate_=rate;bank_=samples;
         slew_=float(1.0-std::exp(-1.0/(rate*.005)));
+        rise_=float(std::exp(1.0/(rate*.150)));followed_=0;
         fadeSamples_=std::max(1,int(std::ceil(rate*.001)));
         prepared_=true;reset();return true;
     }
@@ -117,7 +118,7 @@ public:
     void reset() noexcept {
         voices_={};tails_={};std::fill(dry_.begin(),dry_.end(),Stereo{});
         std::fill(events_.begin(),events_.end(),Event{});
-        cursor_=0;refractory_=0;armed_=true;serial_=0;parametersReady_=false;
+        cursor_=0;refractory_=0;level_=0;valley_=0;attack_=0;serial_=0;parametersReady_=false;
         meters_={};mix_=0;output_=1;levels_.fill(0);
         history_.reset(rate_);historyWidth_=uint32_t(std::ceil(rate_*.005));historyBin_={};historyBinSamples_=0;inputSamples_=0;
     }
@@ -134,6 +135,11 @@ public:
         if (!left || !right || left==right || frames<=0 || !prepared_) return;
         const float db=thresholdDb(p.sensitivity),threshold=gain(db);
         const auto retrigger=std::max(1,int(std::ceil(rate_*bound(p.retriggerMs,1,500,40)*.001)));
+        if (retrigger!=followed_) { // a RETRIGGER under 40 ms asks for faster hits: the follower keeps up with it
+            followed_=retrigger;
+            fall_=float(std::exp(-1.0/std::min(rate_*.040,double(retrigger))));
+            attackSamples_=std::max(1,std::min(retrigger,int(std::ceil(rate_*.012))));
+        }
         const float velocity=bound(p.velocityMatch,0,1,1);
         const float targetOutput=gain(bound(p.outputDb,-24,12,0));
         bool any=false,anySolo=false;
@@ -152,13 +158,20 @@ public:
             bool accepted=false;
             meters_.detectorPeak=std::max(meters_.detectorPeak,peak);
             if (refractory_>0) --refractory_;
-            if (peak<threshold*.5f) armed_=true;
-            if (armed_ && refractory_==0 && peak>=threshold) {
+            // One drum hit = one trigger. A hit is a rise out of what is still ringing, not every swing of the
+            // waveform: level_ rides over the swings (it falls with a 40 ms time constant, so the swings of a
+            // 30 Hz tone stay inside 4 dB), valley_ is the lowest it has been since the last hit, and while a hit
+            // is still building up (12 ms) that lowest point moves along with it.
+            const bool rises=valley_<threshold*.5f || peak>=valley_*newHitRatio;
+            level_=std::max(peak,level_*fall_);
+            if (rises && attack_==0 && refractory_==0 && peak>=threshold) {
                 // The event and original audio cross exactly the same fixed
                 // 3 ms ring. Strength is onset peak, not sample normalization.
                 events_[cursor_]={true,1-velocity+velocity*std::min(1.0f,peak)};
-                armed_=false;refractory_=retrigger;++meters_.acceptedHits;accepted=true;
+                valley_=level_;attack_=attackSamples_;refractory_=retrigger;++meters_.acceptedHits;accepted=true;
             }
+            if (attack_>0) {--attack_;valley_=level_;}
+            else valley_=std::min(valley_*rise_+1.0e-9f,level_);
             recordDetection(input,peak,db,accepted);
             if (due.hit) for (int k=0;k<4;++k)
                 if (usable[k]&&(!anySolo||p.solo[k])) start(k,due.velocity);
@@ -233,9 +246,11 @@ private:
     std::vector<Event> events_;
     size_t cursor_=0;
     double rate_=0;
-    int refractory_=0,fadeSamples_=1;
+    static constexpr float newHitRatio=1.6f; // 4 dB above the lowest point since the last hit
+    int refractory_=0,fadeSamples_=1,attack_=0,attackSamples_=1,followed_=0;
+    float level_=0,valley_=0,fall_=0,rise_=1;
     float slew_=0,mix_=0,output_=1;
-    bool armed_=true,prepared_=false,parametersReady_=false;
+    bool prepared_=false,parametersReady_=false;
     uint64_t serial_=0;
     Telemetry meters_{};
 };

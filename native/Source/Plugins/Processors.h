@@ -55,6 +55,8 @@ public:
     virtual void setBlockTempo(double) noexcept {}
     virtual void configureFrozenExport(double bpm,bool) {setBlockTempo(bpm);}
     virtual bool validateStoredParameters(const juce::ValueTree&) const {return true;}
+    // A module whose analysis needs more than one slot's 6 ms may borrow delay room from the rack's other slots.
+    virtual bool usesChainLatencyPool()const noexcept{return false;}
     virtual bool supportsStagedPreparation()const noexcept{return false;}
     virtual void stagePreparation(double,int){}
     virtual void cancelStagedPreparation()noexcept{}

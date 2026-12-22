@@ -112,6 +112,39 @@ void knownCleanMse() {
                 improvedCases,conservativeCases,worstFast,worstPrecise);
 }
 
+// Real material is never one tone. The default (Precise) used to leave all of these exactly as clipped.
+void severalTones() {
+    double worst=-1000;
+    for(double rate:{44100.,48000.,96000.,192000.}) for(int kind=0;kind<3;++kind) for(double level:{0.8,0.5}) {
+        const int n=static_cast<int>(rate*0.5);
+        std::vector<float> clean(static_cast<std::size_t>(n));
+        double peak=0;
+        std::vector<double> sum(static_cast<std::size_t>(n));
+        for(int i=0;i<n;++i) {
+            const double t=2*hem::pi*i/rate;double x=0;
+            if(kind==0) x=0.6*std::sin(300*t+1)+0.4*std::sin(1130*t+2);
+            else if(kind==1) for(double f:{220.,277.,330.}) for(int h=1;h<5;++h) x+=std::sin(f*h*t+f*h)/h;
+            else for(int h=1;h<7;++h) x+=std::sin(110*h*t+h*h)/h;
+            sum[static_cast<std::size_t>(i)]=x;peak=std::max(peak,std::abs(x));
+        }
+        for(int i=0;i<n;++i) clean[static_cast<std::size_t>(i)]=static_cast<float>(sum[static_cast<std::size_t>(i)]/peak/level);
+        const auto damaged=clipped(clean,1.f);
+        Settings s;s.amount=100;const auto result=run(damaged,damaged,rate,s,256); // threshold, length, algorithm: defaults
+        double before=0,after=0;
+        for(int i=n/10;i<n-n/10;++i) {
+            before+=std::pow(static_cast<double>(damaged[static_cast<std::size_t>(i)])-clean[static_cast<std::size_t>(i)],2);
+            after+=std::pow(static_cast<double>(result.left[static_cast<std::size_t>(i+result.delay)])-clean[static_cast<std::size_t>(i)],2);
+        }
+        const double db=10*std::log10(after/before);
+        worst=std::max(worst,db);
+        require(db<-6,"clips in chords and harmonic sounds are repaired by the default algorithm");
+        require(result.repairs>0,"repairs in several tones are counted");
+        const auto split=run(damaged,damaged,rate,s,17);
+        for(std::size_t i=0;i<split.left.size();++i) require(same(split.left[i],result.left[i]),"repair does not depend on the block size");
+    }
+    std::printf("Several tones, default settings: error falls by at least %.1f dB\n",-worst);
+}
+
 void preserveUnclippedAndTransients() {
     for(double rate:{8000.,48000.,384000.}) for(int algorithm:{0,1}) {
         const int n=static_cast<int>(rate*0.1);
@@ -312,7 +345,7 @@ void invalidInputsAndAllocationSafety() {
 
 int main() {
     const auto began=std::chrono::steady_clock::now();
-    neutralityAndLatency();knownCleanMse();preserveUnclippedAndTransients();
+    neutralityAndLatency();knownCleanMse();severalTones();preserveUnclippedAndTransients();
     parametersAndConservativeSkips();observerAndStereoIsolation();rampsPartitionAndReset();invalidInputsAndAllocationSafety();
     const auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count();
     std::printf("ClipRepairCore: %d checks passed in %.3f seconds\n",checks,elapsed);

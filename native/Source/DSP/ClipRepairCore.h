@@ -11,7 +11,8 @@ struct ClipRepairSettings {
     float interpolationLength=2;   // maximum plateau length, ms, [0.1, 4]
     float amount=0;                // percent, [0, 100]; neutral by default
     float output=0;                // dB, [-24, 6]
-    int algorithm=1;               // 0: cubic Hermite; 1: local sinusoidal model
+    int algorithm=1;               // 0: cubic Hermite; 1: local sinusoidal model, and where the sound is
+                                   // more than one tone, prediction from the clean sound on both sides
     bool listenRepair=false;
     bool bypass=false;
 };
@@ -26,9 +27,19 @@ public:
         // floor, not ceil: the reported delay never exceeds six milliseconds.
         delay_=static_cast<int>(std::floor(rate_*0.006));
         context_=std::max(3,static_cast<int>(std::floor(rate_*0.00075)));
-        ringSize_=static_cast<std::size_t>(2*delay_+16);
+        step_=std::max(1,static_cast<int>(std::lround(rate_/48000)));
+        ahead_=std::max(2,delay_/step_-1);
+        behind_=std::max(ahead_,3*ahead_);
+        workPerSample_=workPerSecond/rate_;workReserve_=workPerSecond*0.003;
+        ringSize_=static_cast<std::size_t>(delay_+std::max(delay_,(behind_+1)*step_)+16);
         dry_.assign(ringSize_,{});
         estimate_.assign(ringSize_,{});
+        const auto window=static_cast<std::size_t>(behind_+ahead_+maximumUnknown+2);
+        for(auto* v:{&sound_,&forward_,&backward_}) v->assign(window,0);
+        clipped_.assign(window,0);
+        unknown_.assign(maximumUnknown,0);answer_.assign(maximumUnknown,0);
+        matrix_.assign(maximumUnknown*maximumUnknown,0);
+        patch_.assign(static_cast<std::size_t>(maximumUnknown*step_),0);
         settings_=sanitise(initial);
         reset();
     }
@@ -36,7 +47,7 @@ public:
     void reset() noexcept {
         std::fill(dry_.begin(),dry_.end(),Pair{});
         std::fill(estimate_.begin(),estimate_.end(),Pair{});
-        position_=0;suppress_={};suppressLevel_={};skipUntil_={};
+        position_=0;modelAge_={-1,-1};work_=workReserve_;suppress_={};suppressLevel_={};skipUntil_={};
         clips_=repairs_=skips_=0;
         amount_.reset(rate_,settings_.amount*0.01f);
         output_.reset(rate_,gain(settings_.output));
@@ -71,6 +82,7 @@ public:
             const auto inputSlot=slot(position_);
             dry_[inputSlot]={finiteInput(left[i]),finiteInput(right[i])};
             estimate_[inputSlot]=dry_[inputSlot];
+            work_=std::min(workReserve_,work_+workPerSample_);
             const auto when=position_-delay_;
             Pair dry{},wet{},delta{};
             if(when>=0) {
@@ -170,16 +182,19 @@ private:
         // Real shoulders must approach/recede, with finite differences much
         // larger than the near-flat tolerance. Reject square pulses, DC and
         // the naturally flat summit of a smooth, very low-frequency peak.
-        if(y0>=p-tol||y1>=p-tol||slopeL<=8*tol||slopeR<=8*tol||
+        if(y0>=p-tol||y1>=p-tol) { ++skips_;return; }
+        if(slopeL<=8*tol||slopeR<=8*tol||
            l2<=l3||r2<=r3||y0-l2>4*(l2-l3)||y1-r2>4*(r2-r3)) {
-            ++skips_;return;
+            if(algorithm!=1||!predictClip(start,length,c,sign,p,y0,y1)) ++skips_;
+            return;
         }
         const double distance=length+1;
         const double m0=1.5*y0-2*l2+0.5*l3;
         const double m1=-1.5*y1+2*r2-0.5*r3;
         double omega=0,sineCoefficient=0;
         if(algorithm==1&&!sinusoid(start,end,c,sign,p,y0,y1,distance,omega,sineCoefficient)) {
-            ++skips_;return;
+            if(!predictClip(start,length,c,sign,p,y0,y1)) ++skips_;
+            return;
         }
         // Validate the complete proposed patch before changing any ring slot.
         // The estimate_ ring is only written after this pass succeeds. Cap
@@ -244,6 +259,147 @@ private:
         }
         return error<=std::max(1.e-18,energy*0.0001);
     }
+    // More than one tone, or a busy shoulder. A real clip is entered and left about as fast as the sound around it
+    // was moving; a plateau that starts with a jump out of something calmer is part of the sound and stays.
+    bool predictClip(std::int64_t start,int length,std::size_t c,double sign,double p,double y0,double y1) noexcept {
+        if(rate_<16000) return false; // a clip is only a sample or two there: nothing to go by
+        double left=0,right=0;
+        const int reach=8*step_;
+        for(int j=1;j<=reach;++j) {
+            left=std::max(left,std::abs(sample(start-j,c)-sample(start-j-1,c)));
+            right=std::max(right,std::abs(sample(start+length-1+j,c)-sample(start+length+j,c)));
+        }
+        if(p-y0>3*left||p-y1>3*right||!predicted(start,length,c,sign,p)) return false;
+        for(int k=0;k<length;++k)
+            estimate_[slot(start+k)][c]=boundedFloat(sign*std::max(std::abs(sample(start+k,c)),patch_[static_cast<std::size_t>(k)]));
+        return true;
+    }
+    // The sound around the clip as an autoregressive model (Burg), and the clipped samples as the values that
+    // fit that model best with everything known around them (least squares). Other clips in reach are solved
+    // along with this one, so they do not pull the result down. Above 48 kHz every step_-th sample is one
+    // problem and the phases are solved one by one. Bounded work, no allocation. patch_ gets |value|.
+    bool predicted(std::int64_t start,int length,std::size_t c,double sign,double p) noexcept {
+        // The work allowed is counted in samples, never in clock time, so the result is always the same. When
+        // clips come faster than that (heavily clipped noise at 192 kHz), the rest are skipped and counted.
+        if(length>static_cast<int>(patch_.size())||work_<=0) return false;
+        // Clips that follow within 5 ms share one model.
+        const bool fresh=modelAge_[c]<0||start-modelAge_[c]>=static_cast<std::int64_t>(modelHold)*step_;
+        bool rises=false;
+        for(int phase=0;phase<step_&&phase<length;++phase) {
+            const int missing=(length-phase+step_-1)/step_;
+            if(missing>maximumUnknown) return false;
+            if(fresh&&phase==0) {
+                if(!gather(start,missing,c,p,behind_,ahead_)) return false;
+                charge();work_-=8.*maximumOrder*total_;
+                if(!model(c)||!fill(c)||!model(c)) return false;
+                modelAge_[c]=start;
+            }
+            if(!gather(start+phase,missing,c,p,2*maximumOrder,std::min(ahead_,2*maximumOrder))) return false;
+            charge();
+            if(!fill(c)) return false;
+            for(int k=0;k<missing;++k) {
+                const double value=static_cast<double>(sound_[static_cast<std::size_t>(first_+k)])*sign;
+                if(!std::isfinite(value)||value>4*p) return false;
+                rises=rises||value>p+tolerance(p);
+                patch_[static_cast<std::size_t>(phase+k*step_)]=std::max(0.,value);
+            }
+        }
+        return rises;
+    }
+    void charge() noexcept { work_-=8.*total_+unknowns_*(0.5*maximumOrder*maximumOrder+4.*maximumOrder); }
+    // sound_: `before` known samples, the clip, `after` samples. Before the clip: as repaired. After it: as it came
+    // in, with the clips in it marked as unknown too.
+    bool gather(std::int64_t start,int missing,std::size_t c,double p,int before,int after) noexcept {
+        first_=before;total_=before+missing+after;unknowns_=0;
+        const double top=p-tolerance(p);
+        for(int i=0;i<total_;++i) {
+            const auto t=start+static_cast<std::int64_t>(i-before)*step_;
+            const auto index=static_cast<std::size_t>(i);
+            bool unknown=i>=before&&i<before+missing;
+            if(i<before) sound_[index]=t<0||position_-t>=static_cast<std::int64_t>(ringSize_)?0.f:estimate_[slot(t)][c];
+            else {
+                sound_[index]=dry_[slot(t)][c];
+                if(!unknown&&std::abs(static_cast<double>(sound_[index]))>=top) {
+                    const double level=sound_[index];
+                    unknown=flat(sample(t-1,c),level)||(t<position_&&flat(sample(t+1,c),level));
+                }
+            }
+            clipped_[index]=0;
+            if(unknown) {
+                if(unknowns_==maximumUnknown) { total_=i;break; }
+                clipped_[index]=1;unknown_[static_cast<std::size_t>(unknowns_++)]=i;
+            }
+        }
+        return total_>=before+missing;
+    }
+    // Burg's method, then the autocorrelation of the prediction filter.
+    bool model(std::size_t c) noexcept {
+        const int order=std::min(maximumOrder,total_/4);
+        std::array<double,maximumOrder+1> a{},previous{};
+        a[0]=1;
+        double power=0;
+        for(int i=0;i<total_;++i) { const auto k=static_cast<std::size_t>(i);forward_[k]=backward_[k]=sound_[k];power+=static_cast<double>(sound_[k])*sound_[k]; }
+        if(power<1.e-12) return false;
+        for(int m=1;m<=order;++m) {
+            // backward_[i] belongs to sample i+m-1 here, so nothing has to be moved between orders.
+            float* f=forward_.data()+m;float* b=backward_.data();
+            const int n=total_-m;
+            std::array<float,8> top{},bottom{};
+            int i=0;
+            for(;i+8<=n;i+=8) for(int j=0;j<8;++j) {
+                const float x=f[i+j],y=b[i+j];
+                top[static_cast<std::size_t>(j)]+=x*y;bottom[static_cast<std::size_t>(j)]+=x*x+y*y;
+            }
+            for(;i<n;++i) { top[0]+=f[i]*b[i];bottom[0]+=f[i]*f[i]+b[i]*b[i]; }
+            double over=0,under=1.e-9*power;
+            for(int j=0;j<8;++j) { over+=top[static_cast<std::size_t>(j)];under+=bottom[static_cast<std::size_t>(j)]; }
+            const double k=-2*over/under;
+            const float kf=static_cast<float>(k);
+            previous=a;
+            for(int j=1;j<=m;++j) a[static_cast<std::size_t>(j)]=previous[static_cast<std::size_t>(j)]+k*previous[static_cast<std::size_t>(m-j)];
+            for(int j=0;j<n;++j) { const float x=f[j],y=b[j];f[j]=x+kf*y;b[j]=y+kf*x; }
+        }
+        for(int lag=0;lag<=maximumOrder;++lag) {
+            double sum=0;
+            for(int i=0;i+lag<=maximumOrder;++i) sum+=a[static_cast<std::size_t>(i)]*a[static_cast<std::size_t>(i+lag)];
+            filter_[c][static_cast<std::size_t>(lag)]=sum;
+        }
+        return true;
+    }
+    // Solve for the clipped samples (Cholesky; samples further apart than the model's order do not meet).
+    bool fill(std::size_t c) noexcept {
+        const auto& b=filter_[c];
+        const auto at=[&](int row,int column)->double& { return matrix_[static_cast<std::size_t>(row*maximumUnknown+column)]; };
+        for(int r=0;r<unknowns_;++r) {
+            const int i=unknown_[static_cast<std::size_t>(r)];
+            for(int q=0;q<=r;++q) { const int lag=i-unknown_[static_cast<std::size_t>(q)];at(r,q)=lag<=maximumOrder?b[static_cast<std::size_t>(lag)]:0; }
+            at(r,r)+=1.e-9*b[0];
+            double sum=0;
+            for(int j=std::max(0,i-maximumOrder);j<=std::min(total_-1,i+maximumOrder);++j)
+                if(!clipped_[static_cast<std::size_t>(j)]) sum-=b[static_cast<std::size_t>(std::abs(j-i))]*sound_[static_cast<std::size_t>(j)];
+            answer_[static_cast<std::size_t>(r)]=sum;
+        }
+        for(int r=0;r<unknowns_;++r) {
+            int begin=0;
+            while(unknown_[static_cast<std::size_t>(r)]-unknown_[static_cast<std::size_t>(begin)]>maximumOrder) ++begin;
+            for(int q=begin;q<=r;++q) {
+                double sum=at(r,q);
+                for(int k=begin;k<q;++k) sum-=at(r,k)*at(q,k);
+                if(r==q) { if(!(sum>0)) return false;at(r,r)=std::sqrt(sum); } else at(r,q)=sum/at(q,q);
+            }
+            double sum=answer_[static_cast<std::size_t>(r)];
+            for(int k=begin;k<r;++k) sum-=at(r,k)*answer_[static_cast<std::size_t>(k)];
+            answer_[static_cast<std::size_t>(r)]=sum/at(r,r);
+        }
+        for(int r=unknowns_-1;r>=0;--r) {
+            double sum=answer_[static_cast<std::size_t>(r)];
+            for(int k=r+1;k<unknowns_&&unknown_[static_cast<std::size_t>(k)]-unknown_[static_cast<std::size_t>(r)]<=maximumOrder;++k)
+                sum-=at(k,r)*answer_[static_cast<std::size_t>(k)];
+            answer_[static_cast<std::size_t>(r)]=sum/at(r,r);
+            sound_[static_cast<std::size_t>(unknown_[static_cast<std::size_t>(r)])]=static_cast<float>(answer_[static_cast<std::size_t>(r)]);
+        }
+        return true;
+    }
     static double prediction(int k,double d,double y0,double y1,double m0,double m1,
                              int algorithm,double omega,double sineCoefficient) noexcept {
         if(algorithm==1) return y0*std::cos(omega*k)+sineCoefficient*std::sin(omega*k);
@@ -259,6 +415,16 @@ private:
         repairPeak.store(correctionPeak,std::memory_order_relaxed);
         activity.store(active,std::memory_order_relaxed);
     }
+    static constexpr int maximumOrder=48,maximumUnknown=96,modelHold=240;
+    static constexpr double workPerSecond=6.0e8;
+    double work_=0,workReserve_=0,workPerSample_=0;
+    int step_=1,behind_=1,ahead_=1,first_=0,total_=0,unknowns_=0;
+    std::vector<float> sound_,forward_,backward_;
+    std::vector<double> answer_,matrix_,patch_;
+    std::vector<int> unknown_;
+    std::vector<std::uint8_t> clipped_;
+    std::array<std::array<double,maximumOrder+1>,2> filter_{};
+    std::array<std::int64_t,2> modelAge_{-1,-1};
     double rate_=48000;
     int delay_=288,context_=36;
     bool validRate_=false;

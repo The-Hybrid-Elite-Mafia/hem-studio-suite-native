@@ -43,6 +43,7 @@ class VocalDeReverbProcessor final : public StudioFaceplateProcessor {
 public:
     enum Index : size_t { reduction, early, tail, ambience, roomSize, damping, clarity, presence, mix, output, mode, algorithm, focus, sensitivity, stereo, learn, resetLearn, bypass };
     VocalDeReverbProcessor();
+    bool usesChainLatencyPool()const noexcept override{return true;} // 1024-point analysis: 21 to 23 ms
     void prepareToPlay(double, int) override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     juce::AudioProcessorEditor* createEditor() override;

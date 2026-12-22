@@ -651,7 +651,10 @@ private:
 				for (int b = 0; b < bands; ++b) {
 					auto &bin = bins[b];
 					bin.output = _impl::mul(bin.output, rot);
-					bin.prevInput = _impl::mul(bin.prevInput, rot);
+					// HEM: when shifting pitch, the input is read between bands. Each band turns by its own amount
+					// here, so blending two turned bands gave a slightly wrong turn (low notes up to 18 cents
+					// sharp). There the exact turn for the position read is applied after blending instead.
+					if (!blockProcess.mappedFrequencies) bin.prevInput = _impl::mul(bin.prevInput, rot);
 					rot = _impl::mul(rot, rotStep);
 				}
 				return;
@@ -712,6 +715,9 @@ private:
 				auto &outputBin = bins[b];
 				Complex prevInput = getFractional<&Band::prevInput>(c, lowIndex, fracIndex);
 				Complex freqTwist = _impl::mul<true>(prediction.input, prevInput);
+				if (blockProcess.mappedFrequencies && blockProcess.newSpectrum) { // HEM: see the note on .prevInput above
+					freqTwist = _impl::mul(freqTwist, std::polar(Sample(1), -bandToFreq(mapPoint.inputBin)*stft.defaultInterval()*Sample(2*M_PI)));
+				}
 				Complex phase = _impl::mul(outputBin.output, freqTwist);
 				outputBin.output = phase/(std::max(prevEnergy, prediction.energy) + noiseFloor);
 			}
@@ -855,6 +861,28 @@ private:
 		return freq*freqMultiplier;
 	}
 	
+	// HEM: the frequency of the tone in a peak, from the phase turn between two analysis blocks. Falls back to the
+	// band average where there is no steady tone.
+	Sample peakFrequency(int start, int end, Sample avgFreq) {
+		if (!blockProcess.newSpectrum) return avgFreq;
+		int top = start;
+		for (int b = start + 1; b < end; ++b) if (energy[b] > energy[top]) top = b;
+		Complex turn = 0;
+		Sample total = 0;
+		for (int c = 0; c < channels; ++c) {
+			auto &bin = bandsForChannel(c)[top];
+			turn += _impl::mul<true>(bin.input, bin.prevInput);
+			total += (_impl::norm(bin.input) + _impl::norm(bin.prevInput))*Sample(0.5);
+		}
+		if (!(_impl::norm(turn) > total*total*Sample(0.25))) return avgFreq;
+		Sample interval = Sample(stft.defaultInterval()), topFreq = bandToFreq(top);
+		Sample turns = std::arg(turn)/Sample(2*M_PI) - topFreq*interval;
+		turns -= std::round(turns);
+		Sample tone = topFreq + turns/interval;
+		if (!(tone > 0) || std::abs(tone - avgFreq) > 2*(bandToFreq(1) - bandToFreq(0))) return avgFreq;
+		return tone;
+	}
+
 	// Identifies spectral peaks using energy across all channels
 	void findPeaks() {
 		peaks.resize(0);
@@ -871,7 +899,9 @@ private:
 				}
 				Sample avgBand = bandSum/energySum;
 				Sample avgFreq = bandToFreq(avgBand);
-				peaks.emplace_back(Peak{avgBand, freqToBand(mapFreq(avgFreq))});
+				// HEM: how far a peak moves comes from its measured frequency, not from where the band average leans
+				Sample toneFreq = peakFrequency(start, end, avgFreq);
+				peaks.emplace_back(Peak{avgBand, avgBand + (freqToBand(mapFreq(toneFreq)) - freqToBand(toneFreq))});
 
 				start = end;
 			}

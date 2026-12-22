@@ -467,6 +467,7 @@ void MainComponent::installSelected(int module){
  double rate;int block,budget;unsigned version;
  {if(!prepared){message.setText("Audio preparation is not ready; check AUDIO / I/O before inserting",juce::dontSendNotification);return;}rate=sampleRate;block=blockSize;budget=chain.slotLatency();version=generation;}
  try{auto processor=hem::createModule(module);if(processor)processor->setBlockTempo(projectBpm.load());auto node=chain.stageNode(std::move(processor),rate,block,budget);bool success=false,offline=false;
+    if(prepared&&generation==version&&!chain.hasRoomFor(selected,node.get()))throw std::runtime_error(hem::InsertChain::noRoomMessage);
     std::unique_ptr<hem::InsertChain::PreparedNode> retired;
     if(prepared&&generation==version){
       offline=deviceManager.getCurrentAudioDevice()==nullptr||!playing();
@@ -920,6 +921,7 @@ juce::Result MainComponent::installExternal(const hem::ExternalPluginState& stat
   juce::String error;auto processor=externalHost.stage(state,rate,block,budget,false,error);
   if(!processor)return juce::Result::fail(error);
   auto node=chain.stageNode(std::move(processor),rate,block,budget);
+  if(!chain.hasRoomFor(slotIndex,node.get()))return juce::Result::fail(hem::InsertChain::noRoomMessage);
   bool installed=false;std::unique_ptr<hem::InsertChain::PreparedNode> retired;
   {const GraphControlGuard lock(*this);
    if(prepared&&generation==expectedGeneration&&!chain.isBusy(slotIndex)){

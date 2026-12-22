@@ -73,5 +73,23 @@ int main(){try{
     require(!core.prepare(std::numeric_limits<double>::infinity(),bank),"Reject infinite sample rate");
     require(core.setBankStopped({}),"Clear bank stopped");l.assign(512,0);r.assign(512,0);l[0]=std::numeric_limits<float>::infinity();r[0]=std::numeric_limits<float>::quiet_NaN();core.process(l.data(),r.data(),512,params);
     for(int i=0;i<512;++i)require(std::isfinite(l[size_t(i)])&&std::isfinite(r[size_t(i)]),"Nonfinite input escaped");
+    // One hit counts once at every Sensitivity that can hear it (the 2026-12 audit counted 2 to 4).
+    {
+        std::vector<float> tick(480);for(size_t i=0;i<tick.size();++i)tick[i]=float(std::sin(double(i)*.05)*std::exp(-double(i)*.01));
+        for(double fs:{44100.,48000.,96000.})for(int kind=0;kind<5;++kind)for(double gap:{.5,.125})for(float sensitivity:{.25f,.5f,.75f,1.f}) {
+            Bank one{};one[0]={tick.data(),nullptr,int(tick.size()),fs};Core counter;require(counter.prepare(fs,one),"Counting prepare");
+            std::vector<float> left(size_t(fs*4.2)),right;int hits=0;uint32_t random=12345;
+            for(double at=.1;at<4;at+=gap,++hits)for(size_t i=0;i<size_t(fs*.45)&&size_t(at*fs)+i<left.size();++i) {
+                const double t=double(i)/fs,w=6.283185307179586*t;random=random*1664525u+1013904223u;const double noise=double(random)/2147483648.-1;
+                const double drum=kind==0?std::sin(55*w)*std::exp(-t*25):kind==1?std::sin(80*w)*std::exp(-t*40)
+                    :kind==2?.5*std::sin(190*w)*std::exp(-t*30)+.6*noise*std::exp(-t*25):kind==3?std::sin(45*w)*std::exp(-t*5)
+                    :(.6*std::sin(110*w)+.4*std::sin(171*w))*std::exp(-t*9);
+                left[size_t(at*fs)+i]+=float(.7*drum);
+            }
+            right=left;Parameters setting;setting.sensitivity=sensitivity;
+            counter.process(left.data(),right.data(),int(left.size()),setting);
+            require(counter.telemetryOnAudioThread().acceptedHits==uint64_t(hits),"One drum hit must count once");
+        }
+    }
     std::cout<<"PASS Drum core: dry/wet latency, stereo layers, missing/valid solo, linked velocity, retrigger boundaries, block partition, resource/input rejection\n";return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

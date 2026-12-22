@@ -32,7 +32,14 @@ struct Biquad {
 };
 class HostDelay {
 public:
-    void prepare(int samples) { delay=std::max(0,samples);for(auto& c:ring)c.assign(static_cast<size_t>(delay+1),0);pos=0; }
+    // `longest` leaves room for a later setDelay().
+    void prepare(int samples,int longest=0) { delay=std::max(0,samples);for(auto& c:ring)c.assign(static_cast<size_t>(std::max(delay,longest)+1),0);pos=0; }
+    // Audio thread, no allocation: a different length starts from silence.
+    void setDelay(int samples) noexcept {
+        if(ring[0].empty())return;
+        samples=std::clamp(samples,0,static_cast<int>(ring[0].size())-1);if(samples==delay)return;
+        delay=samples;pos=0;for(auto& c:ring)std::fill_n(c.begin(),delay+1,0.f);
+    }
     void process(float* l,float* r,int n) noexcept;
 private:
     std::array<std::vector<float>,2> ring; int pos=0,delay=0;
